@@ -1,0 +1,292 @@
+#include <DynamixelShield.h>
+
+#if defined(ARDUINO_AVR_UNO) || defined(ARDUINO_AVR_MEGA2560)
+  #include <SoftwareSerial.h>
+  SoftwareSerial soft_serial(7, 8); // DYNAMIXELShield UART RX/TX
+  #define DEBUG_SERIAL soft_serial
+#elif defined(ARDUINO_SAM_DUE) || defined(ARDUINO_SAM_ZERO)
+  #define DEBUG_SERIAL SerialUSB    
+#else
+  #define DEBUG_SERIAL Serial
+#endif
+
+const uint8_t ID1 = 1;
+const uint8_t ID2 = 2;
+const uint8_t IDgripper = 7;
+const float DXL_PROTOCOL_VERSION = 2.0;
+const int btn1 = 9;  //button1pin
+const int btn2 = 10;  // button2pin (Playing recorded movement)
+const int interval = 800; // Record intervl per state (ms)
+const int rec_dur = 15; // durasi record 1 movement (s)
+const uint32_t accel = 1000; // profile acceleration value
+const uint32_t velo = 1000; // profile velocity
+const uint32_t homvelo = 2000; // velocity for back to home
+const float set_home = 180.0; // Home position for all servo
+
+DynamixelShield dxl;
+
+
+using namespace ControlTableItem;
+//inisiasi state button
+int buttonState1 = 0;
+int lastButtonState1 = HIGH;
+int buttonState2 = 0;
+int lastButtonState2 = HIGH;
+int buttonCounter = 0;
+
+float move1dxl1[rec_dur];
+float move1dxl2[rec_dur];
+float move2dxl1[rec_dur];
+float move2dxl2[rec_dur];
+
+int recordIndex1 = 0;
+int recordIndex2 = 0;
+unsigned long lastRecordTime = 0;
+
+void setup() {
+  // Initialize serial for debugging
+  DEBUG_SERIAL.begin(9600);
+
+  // Initialize Dynamixel Shield
+  dxl.begin(57600);
+  dxl.setPortProtocolVersion(DXL_PROTOCOL_VERSION);
+  
+  // Ping the Dynamixels to ensure connection
+  dxl.ping(ID1);
+  dxl.ping(ID2);
+  dxl.ping(IDgripper);
+
+  // Set both Dynamixels to position control mode
+  dxl.torqueOff(ID1);
+  dxl.setOperatingMode(ID1, OP_POSITION);
+  dxl.writeControlTableItem(accel, ID1, accel); // Set default acceleration
+  dxl.writeControlTableItem(PROFILE_VELOCITY, ID1, velo); // Set default velocity
+  dxl.torqueOn(ID1);
+  
+  dxl.torqueOff(ID2);
+  dxl.setOperatingMode(ID2, OP_POSITION);
+  dxl.writeControlTableItem(accel, ID2, accel); // Set default Profile Acceleration
+  dxl.writeControlTableItem(PROFILE_VELOCITY, ID2, velo); // Set default velocity
+  dxl.torqueOn(ID2);
+
+  // PWM mode gripper dxl
+  dxl.torqueOff(IDgripper);
+  dxl.setOperatingMode(IDgripper, OP_PWM);
+  dxl.torqueOn(IDgripper);
+
+  // pull up button
+  pinMode(btn1, INPUT_PULLUP);
+  pinMode(btn2, INPUT_PULLUP);
+
+  
+  DEBUG_SERIAL.println("System ready");
+  dxl.ledOff(ID1);
+  dxl.ledOff(ID2);
+  dxl.ledOff(IDgripper);
+}
+
+void loop() {
+  buttonState1 = digitalRead(btn1);
+  buttonState2 = digitalRead(btn2);
+  if (buttonState1 == LOW && lastButtonState1 == HIGH) { // Button 1 pressed
+    delay(500); // Debounce delay
+    buttonCounter++;
+    DEBUG_SERIAL.print("Button 1 pressed, case: ");
+    DEBUG_SERIAL.println(buttonCounter);
+
+    switch (buttonCounter) {
+      case 1:
+        backhome();
+        rec1();
+        break;
+      case 2:
+        closeGripper();
+        break;
+      case 3:
+        rec2();
+        break;
+      case 4:
+        openGripper();
+        break;
+      case 5:
+        backhome();
+        delay(2000);
+        action();
+        backhome();
+        buttonCounter = 0;
+        DEBUG_SERIAL.println("Task complete, button state reset to 0");
+        break;
+    }
+  }
+  if (buttonState2 == LOW && lastButtonState2 == HIGH) {
+    delay(500); // Debounce delay
+    DEBUG_SERIAL.println("Button 2 pressed, executing last recorded movement");
+
+    backhome();
+    action();
+    backhome();
+    DEBUG_SERIAL.println("===================================================");
+  }
+
+  lastButtonState1 = buttonState1;
+  lastButtonState2 = buttonState2;
+
+  if (recordIndex1 < rec_dur) {
+    if (buttonCounter == 1 && millis() - lastRecordTime >= interval) {
+      recordMovement1();
+    } else if (buttonCounter == 3 && millis() - lastRecordTime >= interval) {
+      recordMovement2();
+    }
+  }
+}
+
+void backhome() {
+  dxl.torqueOn(ID1);
+  dxl.torqueOn(ID2);
+  
+  dxl.writeControlTableItem(PROFILE_VELOCITY, ID1, homvelo);
+  dxl.writeControlTableItem(PROFILE_VELOCITY, ID2, homvelo);
+
+  dxl.setGoalPosition(ID1, set_home, UNIT_DEGREE);
+  dxl.setGoalPosition(ID2, set_home, UNIT_DEGREE);
+  while(dxl.readControlTableItem(MOVING, ID1) || dxl.readControlTableItem(MOVING, ID2));
+
+  DEBUG_SERIAL.println("Moved to home position");
+}
+
+void rec1() {
+  recordIndex1 = 0;
+  lastRecordTime = millis();
+  dxl.torqueOff(ID1);
+  dxl.torqueOff(ID2);
+  dxl.ledOn(ID1);
+  dxl.ledOn(ID2);
+  DEBUG_SERIAL.println("Recording Movement 1 started");
+}
+
+void recordMovement1() {
+  lastRecordTime = millis();
+  move1dxl1[recordIndex1] = dxl.getPresentPosition(ID1, UNIT_DEGREE);
+  move1dxl2[recordIndex1] = dxl.getPresentPosition(ID2, UNIT_DEGREE);
+  recordIndex1++;
+}
+
+//record2
+void rec2() {
+  recordIndex2 = 0;
+  lastRecordTime = millis();
+  dxl.torqueOff(ID1);
+  dxl.torqueOff(ID2);
+  dxl.ledOn(ID1);
+  dxl.ledOn(ID2);
+  DEBUG_SERIAL.println("Recording Movement 2 started");
+}
+
+void recordMovement2() {
+  lastRecordTime = millis();
+  move2dxl1[recordIndex2] = dxl.getPresentPosition(ID1, UNIT_DEGREE);
+  move2dxl2[recordIndex2] = dxl.getPresentPosition(ID2, UNIT_DEGREE);
+  recordIndex2++;
+}
+
+void closeGripper() {
+  dxl.torqueOn(ID1);
+  dxl.torqueOn(ID2);
+  dxl.torqueOn(IDgripper);
+  dxl.ledOff(ID1);
+  dxl.ledOff(ID2);
+  dxl.setGoalPWM(IDgripper, -25, UNIT_PERCENT); 
+  blinkLED(IDgripper);
+  DEBUG_SERIAL.println("Gripper closed");
+}
+
+void openGripper() {
+  dxl.torqueOn(ID1);
+  dxl.torqueOn(ID2);
+  dxl.ledOff(ID1);
+  dxl.ledOff(ID2);
+  dxl.setGoalPWM(IDgripper, 25, UNIT_PERCENT); // Open gripper by 25% PWM
+  blinkLED(IDgripper);
+  dxl.torqueOff(IDgripper);
+  DEBUG_SERIAL.println("Gripper opened");
+}
+
+void action() {
+  // Execute Movement 1 with velocity 500
+  DEBUG_SERIAL.println("Executing Movement 1 with velocity 500");
+  executeMovement(move1dxl1, move1dxl2, recordIndex1, 1000);
+  
+  // Close gripper
+  DEBUG_SERIAL.println("Executing Gripper Close");
+  closeGripper();
+
+  // Execute Movement 2 with velocity 800
+  DEBUG_SERIAL.println("Executing Movement 2 with velocity 800");
+  executeMovement(move2dxl1, move2dxl2, recordIndex2, 1000);
+
+  // Open gripper
+  DEBUG_SERIAL.println("Executing Gripper Open");
+  openGripper();
+
+  // Blink LEDs to indicate completion
+  blinkLED(ID1);
+  blinkLED(ID2);
+  blinkLED(IDgripper);
+}
+
+void executeMovement(float* posDXL1, float* posDXL2, int index, uint32_t velocity) {
+  dxl.torqueOn(ID1);
+  dxl.torqueOn(ID2);
+  
+  dxl.writeControlTableItem(PROFILE_VELOCITY, ID1, velocity);
+  dxl.writeControlTableItem(PROFILE_VELOCITY, ID2, velocity);
+
+  const int dataPointsPerSecond = 20;
+  const int delayBetweenPoints = 10 / dataPointsPerSecond;
+
+  for (int i = 0; i < index; i++) {
+    dxl.setGoalPosition(ID1, posDXL1[i], UNIT_DEGREE);
+    dxl.setGoalPosition(ID2, posDXL2[i], UNIT_DEGREE);
+
+    for (int j = 0; j < dataPointsPerSecond; j++) {
+      float actualPosDXL1 = dxl.getPresentPosition(ID1, UNIT_DEGREE);
+      float actualPosDXL2 = dxl.getPresentPosition(ID2, UNIT_DEGREE);
+      float actualPosGripper = dxl.getPresentPosition(IDgripper, UNIT_DEGREE);
+
+      DEBUG_SERIAL.print("(");
+      DEBUG_SERIAL.print(actualPosDXL1);
+      DEBUG_SERIAL.print(", ");
+      DEBUG_SERIAL.print(actualPosDXL2);
+      DEBUG_SERIAL.print(", ");
+      DEBUG_SERIAL.print(actualPosGripper);
+      DEBUG_SERIAL.println(")");
+
+      // delay(delayBetweenPoints);
+    }
+  }
+
+  // Print goal positions after the last data point
+  DEBUG_SERIAL.println("Goal positions for DXL1 and DXL2:");
+  DEBUG_SERIAL.print("DXL1: [");
+  for (int i = 0; i < index; i++) {
+    DEBUG_SERIAL.print(posDXL1[i]);
+    if (i < index - 1) DEBUG_SERIAL.print(", ");
+  }
+  DEBUG_SERIAL.println("]");
+  
+  DEBUG_SERIAL.print("DXL2: [");
+  for (int i = 0; i < index; i++) {
+    DEBUG_SERIAL.print(posDXL2[i]);
+    if (i < index - 1) DEBUG_SERIAL.print(", ");
+  }
+  DEBUG_SERIAL.println("]");
+}
+
+void blinkLED(uint8_t dxl_id) {
+  for (int i = 0; i < 10; i++) {
+    dxl.ledOn(dxl_id);
+    delay(100);
+    dxl.ledOff(dxl_id);
+    delay(100);
+  }
+}
